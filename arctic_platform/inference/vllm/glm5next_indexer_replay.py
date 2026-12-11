@@ -81,8 +81,10 @@ def ensure_glm5next_indexer_replay() -> None:
         rows, _, max_pool_code = layout
         return num_layers + sparse * rows, max(num_experts, min(max_pool_code, UINT16_MAX) + 1), top_k
 
-    def capture_pools(op, module, capture, planes, capturer, rows, index, sparse, capture_all, pending, hidden_states,
-                      *args, **kwargs):
+    def capture_pools(pending, capturer, capture, capture_all, planes, sparse, op, module, rows, index,
+                      hidden_states, *args, **kwargs):
+        if index == 0:
+            pending.pools = []
         topk_indices = op(hidden_states, *args, **kwargs)
         k, n = module.index_kpool, hidden_states.shape[0]
         # The last token distinguishes complete pools from a short prefill's partial tail.
@@ -96,9 +98,9 @@ def ensure_glm5next_indexer_replay() -> None:
         pools = torch.div(last, k, rounding_mode="floor")
         # All layers' pools wait for one capture at the last sparse layer while they fit in one layer's at a full batch.
         if n * sparse > capturer.device_buffer.shape[0]:
-            capture(0, pool_entries(pools + 1, planes))
+            capture(index, pool_entries(pools.add_(1), planes))
             return topk_indices
-        pending.pools = [*pending.pools, pools] if index else [pools]
+        pending.pools.append(pools)
         if index == sparse - 1:
             codes, pending.pools = torch.stack(pending.pools, 1).add_(1), None
             capture_all(0, pool_entries(codes, planes).flatten(1))
@@ -106,7 +108,7 @@ def ensure_glm5next_indexer_replay() -> None:
 
     def bind_with_indexers(model, capturer):
         bind(model, capturer)
-        pending = threading.local()  # vLLM runs microbatches in threads, each capturing at its own token offset
+        capture_for_model = None
         for module in model.modules():
             vllm_config = getattr(module, "vllm_config", None)
             if getattr(module, "indexer_op", None) is None or vllm_config is None:
@@ -125,17 +127,18 @@ def ensure_glm5next_indexer_replay() -> None:
             first_row = num_layers + index * rows
 
             # The same vLLM capture operation restores DP/TP rows and offsets microbatches for the whole pool list.
-            pool_capture, all_capture = copy(capturer), copy(capturer)
-            width = rows * module.config.num_experts_per_tok
-            pool_capture.shape_per_token = (1, width)
-            pool_capture.device_buffer = capturer.device_buffer[:, first_row : first_row + rows].view(-1, 1, width)
-            all_rows = capturer.device_buffer[:, num_layers : num_layers + len(sparse) * rows]
-            all_capture.device_buffer = all_rows.view(-1, 1, len(sparse) * width)
+            if capture_for_model is None:
+                pool_capture, all_capture = copy(capturer), copy(capturer)
+                width = rows * module.config.num_experts_per_tok
+                all_rows = capturer.device_buffer[:, num_layers : num_layers + len(sparse) * rows]
+                pool_capture.device_buffer = all_rows.view(-1, len(sparse), width)
+                all_capture.device_buffer = all_rows.view(-1, 1, len(sparse) * width)
+                capture_for_model = partial(capture_pools, threading.local(), capturer, pool_capture.capture,
+                                            all_capture.capture, planes, len(sparse))
 
             # CustomOp dispatches through the method it bound at construction.
-            op._forward_method = partial(capture_pools, op._forward_method, module, pool_capture.capture, planes,
-                                          capturer, slice(first_row, first_row + rows), index, len(sparse),
-                                          all_capture.capture, pending)
+            layer_rows = slice(first_row, first_row + rows)
+            op._forward_method = partial(capture_for_model, op._forward_method, module, layer_rows, index)
 
     bind_with_indexers._arctic_indexer_replay = True  # type: ignore[attr-defined]
     routed_experts_capturer._get_routed_experts_shape = widened_shape
